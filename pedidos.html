@@ -273,6 +273,12 @@
       <label>Descuento HappyCard <input type="number" id="editDescuento" min="0"></label>
     </div>
     <div class="modal-total-final">Total: $<span id="editTotalFinal">0</span></div>
+    <label style="font-size:12px;font-weight:700;">Forma de pago</label>
+    <div style="display:flex;gap:10px;margin:6px 0 10px;font-size:13px;">
+      <label><input type="radio" name="editPago" value="Efectivo"> Efectivo</label>
+      <label><input type="radio" name="editPago" value="Transferencia"> Transferencia</label>
+      <label><input type="radio" name="editPago" value="Tarjeta"> Tarjeta</label>
+    </div>
     <label style="font-size:12px;font-weight:700;">Notas</label>
     <textarea id="editNotas"></textarea>
     <div class="modal-btns">
@@ -1061,6 +1067,10 @@ function abrirEditor(id){
   document.getElementById('editEnvio').value = p.envioFee || 0;
   document.getElementById('editDescuento').value = p.descuento || 0;
   document.getElementById('editNotas').value = p.notas || '';
+  const pagoActual = p.pago || 'Efectivo';
+  document.querySelectorAll('input[name="editPago"]').forEach(radio=>{
+    radio.checked = radio.value === pagoActual;
+  });
   recalcularEdicion();
   document.getElementById('editOverlay').classList.add('show');
 }
@@ -1104,8 +1114,10 @@ document.getElementById('editGuardar').addEventListener('click', ()=>{
   const descuento = Number(document.getElementById('editDescuento').value) || 0;
   const total = Math.max(0, subtotal + envioFee - descuento);
   const notas = document.getElementById('editNotas').value.trim();
+  const pagoRadio = document.querySelector('input[name="editPago"]:checked');
+  const pago = pagoRadio ? pagoRadio.value : 'Efectivo';
 
-  db.collection('pedidos').doc(editandoId).update({ items, subtotal, envioFee, descuento, total, notas })
+  db.collection('pedidos').doc(editandoId).update({ items, subtotal, envioFee, descuento, total, notas, pago })
     .then(()=>{
       document.getElementById('editOverlay').classList.remove('show');
       editandoId = null;
