@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Happy Burger — Panel de pedidos</title>
 <link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <style>
   :root{
     --rojo:#f28d24; --rojo-2:#c96a10; --amarillo:#ffb75e;
@@ -235,6 +237,10 @@
       <span class="ventas live js-estado-conexion">🟡 conectando...</span>
       <span class="ventas" id="ventasTotal">💵 Hoy: $0</span>
       <span class="ventas pedidos" id="ventasPedidos">🍔 0 pedidos</span>
+      <label class="ventas" style="cursor:pointer;display:flex;align-items:center;gap:6px;">
+        <input type="checkbox" id="autoImprimirToggle" style="margin:0;">
+        🖨️ Imprimir automático de nuevos pedidos
+      </label>
     </div>
   </header>
   <div class="board view-section show" id="viewTablero">
@@ -329,6 +335,17 @@
             <span style="flex:1;">Cant</span><span style="flex:2;">Producto</span><span style="flex:1;">$ Total línea</span><span style="width:28px;"></span>
           </div>
           <div id="manualRows"></div>
+
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:700;margin-top:10px;cursor:pointer;">
+            <input type="checkbox" id="manualEsEnvio" style="margin:0;">
+            🛵 Es envío a domicilio (marcar ubicación en el mapa)
+          </label>
+          <div id="manualMapaBox" style="display:none;margin:8px 0;">
+            <div id="manualMapa" style="height:220px;border-radius:10px;border:1.5px solid var(--linea);"></div>
+            <button type="button" id="manualUsarUbicacionBtn" style="width:100%;margin-top:6px;background:#000;color:#fff;border:none;border-radius:8px;padding:8px;font-weight:700;font-size:12.5px;cursor:pointer;">📍 Usar mi ubicación actual</button>
+            <div id="manualZoneStatus" style="font-size:12px;font-weight:700;margin-top:6px;"></div>
+          </div>
+
           <div class="modal-totales">
             <label>Subtotal <span id="manualSubtotal">$0</span></label>
             <label>Envío <input type="number" id="manualEnvio" min="0" value="0"></label>
@@ -707,6 +724,27 @@ let idsConocidos = new Set();
 let wakeLock = null;
 let pedidosCache = {};
 
+(function(){
+  const toggle = document.getElementById('autoImprimirToggle');
+  const guardado = localStorage.getItem('autoImprimirNuevos');
+  toggle.checked = guardado === null ? true : guardado === '1'; // por defecto, activado
+  toggle.addEventListener('change', ()=>{
+    localStorage.setItem('autoImprimirNuevos', toggle.checked ? '1' : '0');
+  });
+})();
+
+// Imprime automáticamente el ticket de un pedido recién llegado (no de los que ya
+// existían al cargar la página, ni de los que ya se imprimieron antes).
+function imprimirAutomaticoSiAplica(nuevosIds){
+  const toggle = document.getElementById('autoImprimirToggle');
+  if(!toggle || !toggle.checked) return;
+  nuevosIds.forEach((id, i)=>{
+    const p = pedidosCache[id];
+    if(!p || (p.estado || 'nuevo') !== 'nuevo') return;
+    setTimeout(()=> imprimirTicketDesdeCache(id), i * 600);
+  });
+}
+
 function comisionTarjeta(){
   const input = document.getElementById('comisionTarjetaInput');
   return Number(input && input.value) || 3.5;
@@ -766,15 +804,20 @@ function conectarListener(){
     .onSnapshot(
       snap=>{
         marcarEstado('🟢 en vivo');
+        let idsNuevos = [];
         if(sonidoListo){
           snap.docChanges().forEach(ch=>{
-            if(ch.type === 'added' && !idsConocidos.has(ch.doc.id)) pitido();
+            if(ch.type === 'added' && !idsConocidos.has(ch.doc.id)){
+              pitido();
+              idsNuevos.push(ch.doc.id);
+            }
           });
         }
         const pedidos = [];
         snap.forEach(doc=>{ idsConocidos.add(doc.id); pedidos.push({id:doc.id, ...doc.data()}); });
         sonidoListo = true;
         renderTablero(pedidos);
+        if(idsNuevos.length) imprimirAutomaticoSiAplica(idsNuevos);
       },
       err=>{
         console.error('Error del listener de pedidos:', err);
@@ -1129,6 +1172,143 @@ document.getElementById('editGuardar').addEventListener('click', ()=>{
 const CENTER_LAT = 20.9311918;
 const CENTER_LNG = -89.5921314;
 
+/* ===================== Mapa de envío en el pedido de mostrador =====================
+   Mismas constantes y fórmula que index.html, para que el costo de envío que se le
+   cobra al cliente por WhatsApp sea idéntico al que calcularía la página real. */
+const RADIUS_KM_MANUAL = 3;
+const MAX_DELIVERY_KM_MANUAL = 12;
+const FREE_ZONE_KM_MANUAL = 0.2;
+
+function haversineKmManual(lat1,lng1,lat2,lng2){
+  const R = 6371;
+  const dLat = (lat2-lat1)*Math.PI/180;
+  const dLng = (lng2-lng1)*Math.PI/180;
+  const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLng/2)**2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+async function distanciaPorCalleManual(lat1,lng1,lat2,lng2){
+  try{
+    const url = `https://router.project-osrm.org/route/v1/driving/${lng1},${lat1};${lng2},${lat2}?overview=false`;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(()=> controller.abort(), 6000);
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    const data = await res.json();
+    if(data.code === 'Ok' && data.routes && data.routes[0]){
+      return { km: data.routes[0].distance / 1000, exacta: true };
+    }
+    throw new Error('OSRM sin ruta');
+  }catch(e){
+    return { km: haversineKmManual(lat1,lng1,lat2,lng2) * 1.3, exacta: false };
+  }
+}
+
+function calcDeliveryFeeManual(distKm){
+  if(distKm > MAX_DELIVERY_KM_MANUAL) return null; // fuera de rango, se confirma a mano
+  if(distKm <= FREE_ZONE_KM_MANUAL) return 0;
+  const extra = Math.max(0, distKm - 1);
+  const fee = 15 + extra * 5;
+  return Math.round(fee / 5) * 5;
+}
+
+let pinManual = {lat:null, lng:null, distKm:null, fee:null, calculando:false};
+let mapaManual, mapaManualMarker, mapaManualReady = false;
+
+function initMapaManual(){
+  if(mapaManualReady) return;
+  mapaManualReady = true;
+  mapaManual = L.map('manualMapa').setView([CENTER_LAT, CENTER_LNG], 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OpenStreetMap'
+  }).addTo(mapaManual);
+  L.circle([CENTER_LAT, CENTER_LNG], {
+    radius: RADIUS_KM_MANUAL*1000, color:'#f28d24', weight:2, fillColor:'#ffb75e', fillOpacity:0.18
+  }).addTo(mapaManual);
+  const businessIcon = L.divIcon({className:'', html:'<div style="font-size:26px;line-height:1;filter:drop-shadow(0 2px 2px rgba(0,0,0,0.4));">🍔</div>', iconSize:[26,26], iconAnchor:[13,22]});
+  L.marker([CENTER_LAT, CENTER_LNG], {icon:businessIcon}).addTo(mapaManual).bindPopup('Happy Burger 🍔');
+  mapaManual.on('click', (e)=> setPinManual(e.latlng.lat, e.latlng.lng));
+}
+
+function setPinManual(lat, lng){
+  pinManual.lat = lat; pinManual.lng = lng;
+  if(mapaManualMarker){
+    mapaManualMarker.setLatLng([lat,lng]);
+  } else {
+    const customerIcon = L.divIcon({className:'', html:'<div style="width:24px;height:24px;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:900;color:#f28d24;text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 3px #fff,1px 1px 0 #fff;">✕</div>', iconSize:[24,24], iconAnchor:[12,12]});
+    mapaManualMarker = L.marker([lat,lng], {draggable:true, icon:customerIcon}).addTo(mapaManual);
+    mapaManualMarker.on('dragend', ()=>{
+      const p = mapaManualMarker.getLatLng();
+      setPinManual(p.lat, p.lng);
+    });
+  }
+  mapaManual.panTo([lat,lng]);
+  actualizarDistanciaManual();
+}
+
+let solicitudDistanciaManualId = 0;
+async function actualizarDistanciaManual(){
+  const box = document.getElementById('manualZoneStatus');
+  if(pinManual.lat === null){ box.textContent = ''; return; }
+  const miSolicitudId = ++solicitudDistanciaManualId;
+  pinManual.calculando = true;
+  box.style.color = '#6b6358';
+  box.textContent = '📡 Calculando distancia por calle...';
+
+  const { km, exacta } = await distanciaPorCalleManual(CENTER_LAT, CENTER_LNG, pinManual.lat, pinManual.lng);
+  if(miSolicitudId !== solicitudDistanciaManualId) return; // el pin ya cambió, se descarta
+  pinManual.distKm = km;
+  pinManual.calculando = false;
+
+  const fee = calcDeliveryFeeManual(km);
+  pinManual.fee = fee;
+  const notaEstimado = exacta ? '' : ' (estimado)';
+
+  if(fee !== null){
+    document.getElementById('manualEnvio').value = fee;
+    recalcularManual();
+    box.style.color = 'var(--verde)';
+    box.textContent = fee === 0
+      ? `✅ Muy cerca (~${km.toFixed(1)} km${notaEstimado}) — envío sin costo 🎉`
+      : `✅ Distancia: ~${km.toFixed(1)} km${notaEstimado} por calle — envío: $${fee} (editable abajo)`;
+  } else {
+    box.style.color = 'var(--rojo-2)';
+    box.textContent = `⚠️ Está algo lejos (~${km.toFixed(1)} km${notaEstimado}) — confirma el costo de envío a mano abajo`;
+  }
+}
+
+document.getElementById('manualEsEnvio').addEventListener('change', (e)=>{
+  const box = document.getElementById('manualMapaBox');
+  box.style.display = e.target.checked ? 'block' : 'none';
+  if(e.target.checked){
+    initMapaManual();
+    requestAnimationFrame(()=> mapaManual.invalidateSize());
+    setTimeout(()=> mapaManual.invalidateSize(), 300);
+  }
+});
+
+document.getElementById('manualUsarUbicacionBtn').addEventListener('click', ()=>{
+  if(!navigator.geolocation){ alert('Este navegador no permite obtener ubicación automática. Toca el mapa para marcar el punto.'); return; }
+  const btn = document.getElementById('manualUsarUbicacionBtn');
+  const original = btn.textContent;
+  btn.textContent = '📡 Buscando ubicación...';
+  btn.disabled = true;
+  navigator.geolocation.getCurrentPosition(
+    pos=>{
+      setPinManual(pos.coords.latitude, pos.coords.longitude);
+      mapaManual.setView([pos.coords.latitude, pos.coords.longitude], 16);
+      btn.textContent = original;
+      btn.disabled = false;
+    },
+    err=>{
+      btn.textContent = original;
+      btn.disabled = false;
+      alert('No se pudo obtener la ubicación automática. Toca directamente el mapa para marcar el punto del cliente.');
+    },
+    { enableHighAccuracy:true, timeout:15000, maximumAge:0 }
+  );
+});
+
 function permutacionesOptimas(matriz){
   const n = matriz.length;
   const paradas = Array.from({length:n-1}, (_,i)=> i+1);
@@ -1285,6 +1465,11 @@ document.getElementById('nuevoManualBtn').addEventListener('click', ()=>{
   document.getElementById('menuPickerCant').value = 1;
   document.getElementById('manualMontoPagado').value = '';
   document.querySelector('input[name="manualPago"][value="Efectivo"]').checked = true;
+  document.getElementById('manualEsEnvio').checked = false;
+  document.getElementById('manualMapaBox').style.display = 'none';
+  document.getElementById('manualZoneStatus').textContent = '';
+  pinManual = {lat:null, lng:null, distKm:null, fee:null, calculando:false};
+  if(mapaManualMarker){ mapaManualMarker.remove(); mapaManualMarker = null; }
   poblarMenuPicker();
   recalcularManual();
   renderPosGrid();
@@ -1365,8 +1550,10 @@ document.getElementById('manualImprimirBtn').addEventListener('click', ()=>{
       if(monto >= total) vuelto = Number((monto - total).toFixed(2));
     }
   }
+  const esEnvio = document.getElementById('manualEsEnvio').checked;
   imprimirTicket({
     nombre: document.getElementById('manualNombre').value.trim() || 'Cliente mostrador',
+    entrega: esEnvio ? 'Envío a domicilio' : 'Recoger en tienda',
     items, subtotal, envioFee, descuento, total,
     pago, cambioTxt, vuelto,
     notas: document.getElementById('manualNotas').value.trim(),
@@ -1419,8 +1606,14 @@ document.getElementById('manualGuardar').addEventListener('click', ()=>{
   btn.disabled = true;
   btn.textContent = 'Guardando...';
 
+  const esEnvio = document.getElementById('manualEsEnvio').checked;
+  const entrega = esEnvio ? 'Envío a domicilio' : 'Recoger en tienda';
+  const ubicacion = (esEnvio && pinManual.lat !== null)
+    ? { lat: pinManual.lat, lng: pinManual.lng, distanciaKm: pinManual.distKm !== null ? Number(pinManual.distKm.toFixed(2)) : null }
+    : null;
+
   db.collection('pedidos').add({
-    nombre, telefono:'', entrega:'Recoger en tienda', referencia:'', ubicacion:null,
+    nombre, telefono:'', entrega, referencia:'', ubicacion,
     pago, cambioTxt, montoPagado, vuelto, notas,
     items, subtotal, envioFee, descuento, total,
     estado, origen:'mostrador',
